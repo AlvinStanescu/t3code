@@ -671,25 +671,41 @@ export async function databaseBackupBlocker(
 }
 
 // A child-process copy: closing any descriptor this process opens on the database drops the snapshot's POSIX locks.
-async function copyWithoutOpening(source: string, destination: string): Promise<void> {
+async function copyWithoutOpening(
+  source: string,
+  destination: string,
+  signal?: AbortSignal,
+): Promise<void> {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   if (process.platform === "win32") return NodeFSP.copyFile(source, destination);
-  if (!(await runCp([source, destination]))) throw new Error(`cp ${source} failed.`);
+  if (!(await runCp([source, destination], signal))) throw new Error(`cp ${source} failed.`);
 }
 
-// Copies the main file while the server runs; an open read transaction stops SQLite resetting the WAL,
-// which `finish` copies after the stop and which overrides any page the copy caught mid-checkpoint.
-// Leave out `-shm`: its backfill count could make SQLite trust pages from a partial checkpoint.
+// Copies or reflinks the main file while the server runs; an open read transaction stops SQLite
+// resetting the WAL, which `finish` copies after the stop and which overrides any page the copy
+// caught mid-checkpoint. Leave out `-shm`: its backfill count could make SQLite trust pages from a
+// partial checkpoint. macOS `cp -c` clones a file in one step, so there the offline backup clones.
 async function startOnlineDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
+  signal: AbortSignal,
   probe: Partial<BackupSpaceProbe> = {},
 ): Promise<(() => Promise<void>) | undefined> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (await pathExists(backupDir)) return undefined;
   const { canClone } = { ...filesystemBackupSpaceProbe, ...probe };
-  if (await canClone(pending.dbPath, NodePath.dirname(backupDir)).catch(() => true))
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
+  const platform = process.platform;
+  if (
+    platform === "darwin" &&
+    (await canClone(pending.dbPath, NodePath.dirname(backupDir)).catch(() => true))
+  )
     return undefined;
+  // Coreutils before 9.0 reflinks only when asked to.
+  const copyFile = (source: string, destination: string) =>
+    platform === "linux"
+      ? copyDatabaseFile(source, destination, signal, copyWithoutOpening)
+      : copyWithoutOpening(source, destination, signal);
   const NodeSqlite = await import("node:sqlite").catch(() => undefined);
   if (NodeSqlite === undefined) return undefined;
 
@@ -714,6 +730,8 @@ async function startOnlineDatabaseBackup(
     NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
   const fallBack = async (cause: unknown) => {
     await discardStaging();
+    // A stop aborts the copy; the offline backup then sees the abort and leaves the update pending.
+    if (signal.aborted) return undefined;
     process.stderr.write(
       `[service-launcher] Copying the database while the server runs failed; backing it up offline: ${cause instanceof Error ? cause.message : String(cause)}\n`,
     );
@@ -739,8 +757,9 @@ async function startOnlineDatabaseBackup(
     if (mode.toLowerCase() !== "wal") throw new Error(`journal_mode is ${mode}, not wal.`);
     snapshot.exec("BEGIN");
     snapshot.prepare("SELECT count(*) FROM sqlite_schema").get();
+    if (platform === "linux") checkpointUpToSnapshot(NodeSqlite.DatabaseSync, dbPath);
     originalSize = (await NodeFSP.stat(dbPath)).size;
-    await copyWithoutOpening(dbPath, mainCopy);
+    await copyFile(dbPath, mainCopy);
     await syncFile(mainCopy);
   } catch (cause) {
     release();
@@ -752,7 +771,7 @@ async function startOnlineDatabaseBackup(
       if (!(await pathExists(wal)))
         throw new Error("the WAL disappeared while the snapshot was open.");
       const walCopy = databaseBackupFile(stagingDir, "-wal");
-      await copyWithoutOpening(wal, walCopy);
+      await copyFile(wal, walCopy);
       await syncFile(walCopy);
       release();
       // The WAL can supply both page one and the latest event even if older pages are missing.
@@ -778,6 +797,24 @@ async function startOnlineDatabaseBackup(
       await fallBack(cause);
     }
   };
+}
+
+// No checkpoint can pass the held snapshot, so after this one none writes the main file mid-copy: on
+// XFS one waiting behind the reflink stalls every reader. Best effort, as the WAL overrides pages.
+// A second connection, as SQLite won't checkpoint in a read transaction; closing it while the
+// snapshot is open is safe because SQLite keeps the descriptor for the snapshot's locks.
+function checkpointUpToSnapshot(
+  DatabaseSync: typeof import("node:sqlite").DatabaseSync,
+  dbPath: string,
+): void {
+  try {
+    const db = new DatabaseSync(dbPath, { timeout: 5_000 });
+    try {
+      db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    } finally {
+      db.close();
+    }
+  } catch {}
 }
 
 // A read transaction stops another process (a `t3` CLI command) closing the database from
@@ -1918,6 +1955,7 @@ export class Launcher {
     const finishOnlineBackup = await startOnlineDatabaseBackup(
       this.#baseDir,
       pending,
+      this.#stopSignal.signal,
       this.#backupSpaceProbe,
     ).catch(() => undefined);
     this.#child = null;
